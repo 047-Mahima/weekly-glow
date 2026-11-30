@@ -69,6 +69,14 @@ textarea{min-height:70px;resize:vertical}
 .track{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px}
 .item{display:flex;gap:8px;align-items:flex-start;margin-top:6px;font-size:14px;cursor:pointer}
 .item input{margin-top:4px}
+.item-label{display:flex;gap:8px;align-items:flex-start;flex:1;cursor:pointer}
+.item-edit{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px}
+.item-edit input{flex:1 1 200px;padding:5px 8px;font-size:13px}
+.item-add{margin-top:8px}
+.item-add input{padding:5px 8px;font-size:13px;border-style:dashed}
+.ms-edit{display:flex;flex-direction:column;gap:8px;padding:10px 0;border-bottom:1px solid #f1f2f5}
+.ms-edit.add{border-bottom:0}
+.ms-edit input,.ms-edit select{font-size:13px;padding:6px 8px}
 .doneTxt{text-decoration:line-through;color:var(--muted)}
 .ms{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #f1f2f5}
 .ms:last-child{border-bottom:0}
@@ -285,6 +293,7 @@ const defaults = {
 };
 
 const S = load();
+let editing = null; // which topic or milestone is open in the editor, e.g. 'topic:Frontend:0'
 
 /* ---------- helpers ---------- */
 const $ = s => document.querySelector(s);
@@ -440,45 +449,100 @@ function renderNotes() {
     </div>`).join('') || '<p class="muted small" style="margin-top:12px">Your ideas will land here. No need to be polished.</p>';
 }
 
+/* ---------- editable data: study topics & roadmap ---------- */
+// Seeds the editable copies on first use. Topic ids match the old 'Track:index' keys,
+// so existing checkmarks and roadmap completions carry over.
+function ensureEditable() {
+  if (!S.topics) {
+    S.topics = {};
+    TRACKS.forEach(t => { S.topics[t.name] = t.items.map((text, i) => ({ id: `${t.name}:${i}`, text })); });
+  }
+  if (!S.roadmap) S.roadmap = MILESTONES.map(m => ({ ...m }));
+}
+function findTopic(id) {
+  for (const name of Object.keys(S.topics)) {
+    const it = S.topics[name].find(x => x.id === id);
+    if (it) return it;
+  }
+  return null;
+}
+
 /* ---------- study ---------- */
 function renderStudy() {
-  $('#tracks').innerHTML = TRACKS.map(t => {
-    const done = t.items.filter((_, i) => S.study[`${t.name}:${i}`]).length;
-    const pct = Math.round((done / t.items.length) * 100);
+  $('#tracks').innerHTML = Object.keys(S.topics).map(name => {
+    const items = S.topics[name];
+    const done = items.filter(it => S.study[it.id]).length;
+    const pct = items.length ? Math.round((done / items.length) * 100) : 0;
     return `<div class="track">
       <div class="row" style="justify-content:space-between">
-        <b>${t.name}</b><span class="muted small">${done}/${t.items.length}</span>
+        <b>${esc(name)}</b><span class="muted small">${done}/${items.length}</span>
       </div>
       <div class="bar"><span style="width:${pct}%;background:var(--study)"></span></div>
-      ${t.items.map((it, i) => {
-        const id = `${t.name}:${i}`;
-        return `<label class="item">
-          <input type="checkbox" data-act="topic" data-id="${esc(id)}" ${S.study[id] ? 'checked' : ''}>
-          <span class="${S.study[id] ? 'doneTxt' : ''}">${esc(it)}</span>
-        </label>`;
-      }).join('')}
+      ${items.map(it => editing === `topic:${it.id}` ? `
+        <form class="item-edit" data-form="topic" data-id="${esc(it.id)}">
+          <input name="text" value="${esc(it.text)}" required aria-label="Topic name">
+          <button class="btn sm" type="submit">Save</button>
+          <button class="link" type="button" data-act="cancel">Cancel</button>
+          <button class="link" type="button" data-act="deltopic" data-id="${esc(it.id)}">Delete</button>
+        </form>` : `
+        <div class="item">
+          <label class="item-label">
+            <input type="checkbox" data-act="topic" data-id="${esc(it.id)}" ${S.study[it.id] ? 'checked' : ''}>
+            <span class="${S.study[it.id] ? 'doneTxt' : ''}">${esc(it.text)}</span>
+          </label>
+          <button class="link" type="button" data-act="edittopic" data-id="${esc(it.id)}">Edit</button>
+        </div>`).join('')}
+      <form class="item-add" data-form="addtopic" data-track="${esc(name)}">
+        <input name="text" placeholder="+ Add a topic" aria-label="Add a topic">
+      </form>
     </div>`;
   }).join('');
 }
 
 /* ---------- roadmap ---------- */
+function catOptions(selected) {
+  return Object.keys(CAT).map(k => `<option value="${k}" ${k === selected ? 'selected' : ''}>${CAT[k].label}</option>`).join('');
+}
 function renderRoad() {
-  const done = MILESTONES.filter(m => S.milestones[m.id]).length;
-  $('#roadCount').textContent = `${done} of ${MILESTONES.length} done`;
-  $('#road').innerHTML = MILESTONES.slice().sort((a, b) => a.date.localeCompare(b.date)).map(m => {
+  const list = S.roadmap.slice().sort((a, b) => a.date.localeCompare(b.date));
+  const done = list.filter(m => S.milestones[m.id]).length;
+  $('#roadCount').textContent = `${done} of ${list.length} done`;
+  $('#road').innerHTML = list.map(m => {
+    if (editing === `ms:${m.id}`) return `
+      <form class="ms-edit" data-form="ms" data-id="${esc(m.id)}">
+        <input name="title" value="${esc(m.title)}" required aria-label="Milestone">
+        <div class="row">
+          <input name="date" type="date" value="${esc(m.date)}" required aria-label="Target date" style="flex:1 1 150px">
+          <select name="cat" aria-label="Category" style="flex:1 1 150px">${catOptions(m.cat)}</select>
+        </div>
+        <div class="row">
+          <button class="btn sm" type="submit">Save</button>
+          <button class="link" type="button" data-act="cancel">Cancel</button>
+          <button class="link" type="button" data-act="delms" data-id="${esc(m.id)}">Delete</button>
+        </div>
+      </form>`;
     const isDone = !!S.milestones[m.id];
-    const c = CAT[m.cat];
+    const c = CAT[m.cat] || CAT.life;
     const late = !isDone && m.date < TODAY;
     const status = isDone ? 'Done, lovely work' : late ? "Still on the way, let's gently re-plan" : `Aim for ${fmt(m.date)}`;
     return `<div class="ms${isDone ? ' done' : ''}">
-      <button class="tick" data-act="ms" data-id="${m.id}" aria-label="Mark as done"
+      <button class="tick" data-act="ms" data-id="${esc(m.id)}" aria-label="Mark as done"
         style="border-color:${c.color};${isDone ? `background:${c.color}` : ''}">${isDone ? '✓' : ''}</button>
-      <div>
+      <div style="flex:1">
         <div class="ms-t">${esc(m.title)}</div>
         <div class="muted small"><span class="dot" style="background:${c.color}"></span>${c.label} · ${status}</div>
       </div>
+      <button class="link" type="button" data-act="editms" data-id="${esc(m.id)}">Edit</button>
     </div>`;
-  }).join('');
+  }).join('') + `
+    <form class="ms-edit add" data-form="addms">
+      <input name="title" placeholder="+ Add a milestone" required aria-label="New milestone">
+      <div class="row">
+        <input name="date" type="date" required aria-label="Target date" style="flex:1 1 150px">
+        <select name="cat" aria-label="Category" style="flex:1 1 150px">${catOptions('health')}</select>
+        <button class="btn sm" type="submit">Add</button>
+      </div>
+    </form>`;
 }
 
 function render() {
@@ -534,6 +598,27 @@ document.addEventListener('click', e => {
       S.milestones[id] = !S.milestones[id];
       save();
       break;
+    case 'edittopic':
+      editing = `topic:${id}`;
+      break;
+    case 'deltopic':
+      Object.keys(S.topics).forEach(name => { S.topics[name] = S.topics[name].filter(x => x.id !== id); });
+      delete S.study[id];
+      editing = null;
+      save();
+      break;
+    case 'editms':
+      editing = `ms:${id}`;
+      break;
+    case 'delms':
+      S.roadmap = S.roadmap.filter(x => x.id !== id);
+      delete S.milestones[id];
+      editing = null;
+      save();
+      break;
+    case 'cancel':
+      editing = null;
+      break;
     default:
       return;
   }
@@ -566,6 +651,44 @@ $('#nForm').addEventListener('submit', e => {
   if (!text) return;
   S.notes.unshift({ id: uid(), type: $('#nType').value, text });
   $('#nText').value = '';
+  save();
+  render();
+});
+
+/* ---------- editable forms (topics & milestones) ---------- */
+document.addEventListener('submit', e => {
+  const f = e.target;
+  const kind = f.dataset.form;
+  if (!kind) return;
+  e.preventDefault();
+  switch (kind) {
+    case 'topic': {
+      const it = findTopic(f.dataset.id);
+      if (it) it.text = f.elements.text.value.trim();
+      break;
+    }
+    case 'addtopic': {
+      const text = f.elements.text.value.trim();
+      if (!text) return;
+      S.topics[f.dataset.track].push({ id: uid(), text });
+      f.elements.text.value = '';
+      break;
+    }
+    case 'ms': {
+      const m = S.roadmap.find(x => x.id === f.dataset.id);
+      if (m) Object.assign(m, { title: f.elements.title.value.trim(), date: f.elements.date.value, cat: f.elements.cat.value });
+      break;
+    }
+    case 'addms': {
+      const title = f.elements.title.value.trim();
+      if (!title || !f.elements.date.value) return;
+      S.roadmap.push({ id: uid(), title, date: f.elements.date.value, cat: f.elements.cat.value });
+      break;
+    }
+    default:
+      return;
+  }
+  editing = null;
   save();
   render();
 });
@@ -611,6 +734,7 @@ $('#importFile').addEventListener('change', async e => {
     const next = { ...structuredClone(defaults), ...data };
     Object.keys(S).forEach(k => delete S[k]);
     Object.assign(S, next);
+    ensureEditable();
     save();
     render();
     say('Backup restored.');
@@ -620,6 +744,7 @@ $('#importFile').addEventListener('change', async e => {
   e.target.value = '';
 });
 
+ensureEditable();
 if (!S.seeded) seed();
 renderHero();
 render();
